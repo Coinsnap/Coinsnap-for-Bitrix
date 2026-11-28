@@ -17,10 +17,17 @@ namespace Coinsnap\Http {
     class CurlClient implements ClientInterface
     {
         public static array $calls = [];
+        /** @var array<int, array{0:string,1:string,2:int,3:string}> method, URL pattern, status, body: answered before the routes below */
+        public static array $first = [];
         public function setCurlOptions(array $options) {}
         public function request(string $method, string $url, array $headers = [], string $body = ''): ResponseInterface
         {
             self::$calls[] = [$method, $url, $body];
+            foreach (self::$first as [$m, $pattern, $status, $responseBody]) {
+                if ($m === $method && preg_match($pattern, $url)) {
+                    return new Response($status, $responseBody, []);
+                }
+            }
             $routes = [
                 ['GET', '#coingecko#', '{"rates":{"eur":{"value":90000},"usd":{"value":100000}}}'],
                 ['GET', '#/api-keys/current$#', '{"permissions":["btcpay.store.cancreateinvoice:BTC-STORE-1","btcpay.store.canviewinvoices:BTC-STORE-1","btcpay.store.webhooks.canmodifywebhooks:BTC-STORE-1"]}'],
@@ -275,6 +282,33 @@ namespace {
     $m = $r['body']['metadata'] ?? [];
     check('sparse order: invoice created, orderNumber falls back to the ID', $r['template'] === 'redirect' && ($r['body']['orderId'] ?? null) === '58'
         && ($m['orderNumber'] ?? null) === '58' && !isset($m['customerName']) && !isset($m['lineItems']), $m);
+
+    // ===== New Coinsnap store: the real API answers 400 "No webhooks found." for an empty webhook list =====
+    function newStorePay(array $webhookList, array $create): array
+    {
+        Option::$values = ['main:server_name' => 'shop.example'];
+        Bitrix\Sale\PaySystem\Logger::$lines = [];
+        CurlClient::$calls = [];
+        CurlClient::$first = [array_merge(['GET', '#/webhooks$#'], $webhookList), array_merge(['POST', '#/webhooks$#'], $create)];
+        $handler = new CoinsnapHandler(['COINSNAP_RETURNURL' => 'https://shop.example/personal/order/', 'COINSNAP_STATUS_NEW' => 'N',
+            'COINSNAP_PROVIDER' => 'coinsnap', 'COINSNAP_STORE_ID' => 'CS-NEW', 'COINSNAP_API_KEY' => 'cs-key-1234']);
+        $template = $handler->initiatePay(new Payment(9, new Order(59, 'EUR', ['PRICE' => 10.0]), 10.0));
+        CurlClient::$first = [];
+        $posted = fn (string $path) => count(array_filter(CurlClient::$calls, fn ($c) => $c[0] === 'POST' && preg_match($path, $c[1])));
+        return ['template' => $template, 'message' => $handler->extra['message'] ?? null, 'webhooks' => $posted('#/webhooks$#'), 'invoices' => $posted('#/invoices$#'),
+            'stored' => json_decode(Option::get('coinsnap.payment', 'webhook_' . md5('coinsnap|CS-NEW'), ''), true)['secret'] ?? '',
+            'log' => implode("\n", Bitrix\Sale\PaySystem\Logger::$lines)];
+    }
+    $created = [200, '{"id":"WH-NEW","secret":"fresh-secret","url":"https://shop.example/bitrix/tools/sale_ps_result.php"}'];
+    $r = newStorePay([400, '{"message":"No webhooks found."}'], $created);
+    check('new store: 400 "No webhooks found." is an empty list, the webhook is registered', $r['webhooks'] === 1 && $r['stored'] === 'fresh-secret', $r);
+    check('new store: the payment starts', $r['template'] === 'redirect' && $r['invoices'] === 1 && $r['message'] === null, $r);
+    foreach ([[400, '{"message":"Store ID is required."}'], [400, 'Bad Request'], [401, '{"message":"Unauthorized"}'], [403, '{"message":"Forbidden"}'],
+        [429, '{"message":"Too many requests"}'], [500, '{"error":"An error occurred while trying to get webhooks."}']] as $answer) {
+        $r = newStorePay($answer, $created);
+        check("new store: webhook list answer {$answer[0]} " . substr($answer[1], 0, 30) . ' stays an error, nothing is registered, no payment',
+            $r['webhooks'] === 0 && $r['stored'] === '' && $r['invoices'] === 0 && $r['message'] === 'SALE_COINSNAP_WEBHOOK_ERROR', $r);
+    }
 
     echo "\n{$passed} passed, {$failed} failed\n";
     exit($failed === 0 ? 0 : 1);

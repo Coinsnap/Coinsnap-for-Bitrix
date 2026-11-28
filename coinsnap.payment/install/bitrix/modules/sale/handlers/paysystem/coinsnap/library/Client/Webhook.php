@@ -127,6 +127,11 @@ class Webhook extends AbstractClient {
                 $r[] = $item;
             }
             return $r;
+        }
+        // Coinsnap answers a store without webhooks with 400 {"message":"No webhooks found."}: an empty list, not an error.
+        $answer = json_decode((string) $response->getBody(), true);
+        if ($response->getStatus() === 400 && is_array($answer) && ($answer['message'] ?? null) === 'No webhooks found.') {
+            return [];
         } else {
             throw $this->getExceptionByStatusCode($method, $url, (int)$response->getStatus(), $response->getBody());
         }
