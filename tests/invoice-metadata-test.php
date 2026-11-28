@@ -310,6 +310,26 @@ namespace {
             $r['webhooks'] === 0 && $r['stored'] === '' && $r['invoices'] === 0 && $r['message'] === 'SALE_COINSNAP_WEBHOOK_ERROR', $r);
     }
 
+    // ===== The API's reason for a refusal is logged (the buyer's text stays the same) =====
+    $r = newStorePay([400, '{"message":"No webhooks found."}'], [403, '{"message":"This store has reached its webhook limit. Please contact support to raise it."}']);
+    check('refused webhook: status and the API\'s reason are logged', str_contains($r['log'], 'the webhook could not be registered (status 403: This store has reached its webhook limit.'), $r['log']);
+    check('refused webhook: the buyer still sees the same text and no payment starts', $r['message'] === 'SALE_COINSNAP_WEBHOOK_ERROR' && $r['invoices'] === 0, $r);
+    $r = newStorePay([429, '{"message":"Too many requests, please try again later."}'], $created);
+    check('failed webhook check: status and reason are logged', str_contains($r['log'], '(status 429: Too many requests, please try again later.)'), $r['log']);
+    $r = newStorePay([400, '{"message":"No webhooks found."}'], [400, json_encode(['message' => "<b>Webhook URL</b>\nmust be a valid HTTPS URL " . str_repeat('x', 500)])]);
+    check('refused webhook: the logged reason is one line of plain text, at most 200 characters',
+        str_contains($r['log'], '(status 400: Webhook URL must be a valid HTTPS URL x') && !str_contains($r['log'], '<b>') && !str_contains($r['log'], str_repeat('x', 180)), $r['log']);
+    $r = newStorePay([400, '{"message":"No webhooks found."}'], [500, '<html>Internal Server Error</html>']);
+    check('refused webhook: an answer without a message logs the status only', str_contains($r['log'], 'the webhook could not be registered (status 500)'), $r['log']);
+    $webhookLog = $r['log'];
+    CurlClient::$first = [['POST', '#/invoices$#', 403, '{"message":"Top up your prepaid balance to accept new payments."}']];
+    Bitrix\Sale\PaySystem\Logger::$lines = [];
+    $r = invoiceRequest('coinsnap', new Order(60, 'EUR', ['PRICE' => 10.0]));
+    CurlClient::$first = [];
+    $log = implode("\n", Bitrix\Sale\PaySystem\Logger::$lines);
+    check('refused invoice: status and the API\'s reason are logged', str_contains($log, 'invoice creation failed for order 60 (status 403: Top up your prepaid balance to accept new payments.)'), $log);
+    check('no API key or store ID in these log lines', !preg_match('/cs-key-1234|CS-NEW|CS-STORE-1/', $webhookLog . $log));
+
     echo "\n{$passed} passed, {$failed} failed\n";
     exit($failed === 0 ? 0 : 1);
 }

@@ -66,6 +66,7 @@ class CoinsnapHandler extends PaySystem\ServiceHandler {
                 || $this->registerWebhook($this->getApiUrl($payment), $this->getApiKey($payment), $this->getStoreId($payment), $this->getPaymentProvider($payment));
         } catch (\Throwable $e) {
             $webhookReady = false;
+            Logger::addError('Coinsnap: the webhook could not be checked (' . self::apiRefusal($e) . ')');
         }
         if (!$webhookReady) {
             Logger::addError('Coinsnap: the webhook could not be checked or registered');
@@ -121,7 +122,7 @@ class CoinsnapHandler extends PaySystem\ServiceHandler {
                     $walletMessage
                 )->getData();
             } catch (\Throwable $e) {
-                Logger::addError(sprintf('Coinsnap: invoice creation failed for order %d (status %d)', (int) $order_id, (int) $e->getCode()));
+                Logger::addError(sprintf('Coinsnap: invoice creation failed for order %d (%s)', (int) $order_id, self::apiRefusal($e)));
                 $invoiceData = [];
             }
 
@@ -593,7 +594,7 @@ class CoinsnapHandler extends PaySystem\ServiceHandler {
             $webhook = $whClient->createWebhook($storeId, $this->getWebhookUrl(), $webhook_events, null)->getData();
         }
         catch (\Throwable $e) {
-            Logger::addError(sprintf('Coinsnap: the webhook could not be registered (status %d)', (int) $e->getCode()));
+            Logger::addError('Coinsnap: the webhook could not be registered (' . self::apiRefusal($e) . ')');
             return false;
         }
         if (empty($webhook['id']) || empty($webhook['secret'])) {
@@ -603,5 +604,17 @@ class CoinsnapHandler extends PaySystem\ServiceHandler {
         $value = json_encode(['id' => $webhook['id'], 'secret' => $webhook['secret'], 'url' => $webhook['url'] ?? $this->getWebhookUrl()]);
         Main\Config\Option::set('coinsnap.payment', self::webhookOptionName((string) $provider, (string) $storeId), $value);
         return true;
+    }
+
+    // For the log: the HTTP status and the API's own reason ("status 403: This store has reached its webhook limit"),
+    // as one line of plain text of at most 200 characters. Never a key, a secret or a request body.
+    private static function apiRefusal(\Throwable $e): string {
+        if (!$e instanceof \Coinsnap\Exception\RequestException) {
+            return 'no answer from the server';
+        }
+        $answer = json_decode($e->getResponseBody(), true);
+        $reason = is_array($answer) && is_string($answer['message'] ?? null) ? trim((string) preg_replace('/\s+/', ' ', strip_tags($answer['message']))) : '';
+        $reason = function_exists('mb_substr') ? mb_substr($reason, 0, 200) : substr($reason, 0, 200);
+        return 'status ' . (int) $e->getCode() . ($reason !== '' ? ': ' . $reason : '');
     }
 }
