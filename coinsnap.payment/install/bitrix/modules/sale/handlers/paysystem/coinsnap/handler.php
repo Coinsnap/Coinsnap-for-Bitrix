@@ -70,7 +70,8 @@ class CoinsnapHandler extends PaySystem\ServiceHandler {
         }
         if (!$webhookReady) {
             Logger::addError('Coinsnap: the webhook could not be checked or registered');
-            $this->setExtraParams(['message' => Loc::getMessage('SALE_COINSNAP_WEBHOOK_ERROR')]);
+            // The buyer gets a general text; the reason is in the log lines above.
+            $this->setExtraParams(['message' => Loc::getMessage('SALE_COINSNAP_ERROR_FORM')]);
             return $this->showTemplate($payment, 'template');
         }
 
@@ -471,7 +472,7 @@ class CoinsnapHandler extends PaySystem\ServiceHandler {
     }
 
     public function getApiUrl($payment){
-        return ($this->getBusinessValue($payment, 'COINSNAP_PROVIDER') === 'btcpay')? $this->getBusinessValue($payment, 'BTCPAY_SERVER_URL') : 'https://app.coinsnap.io';
+        return ($this->getBusinessValue($payment, 'COINSNAP_PROVIDER') === 'btcpay')? $this->getBusinessValue($payment, 'BTCPAY_SERVER_URL') : COINSNAP_SERVER_URL;
     }
 
     public function getStoreId($payment){
