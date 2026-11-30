@@ -17,10 +17,17 @@ namespace Coinsnap\Http {
     class CurlClient implements ClientInterface
     {
         public static array $calls = [];
+        /** @var array<int, array{0:string,1:string,2:int,3:string}> method, URL pattern, status, body: answered before the routes below */
+        public static array $first = [];
         public function setCurlOptions(array $options) {}
         public function request(string $method, string $url, array $headers = [], string $body = ''): ResponseInterface
         {
             self::$calls[] = [$method, $url, $body];
+            foreach (self::$first as [$m, $pattern, $status, $responseBody]) {
+                if ($m === $method && preg_match($pattern, $url)) {
+                    return new Response($status, $responseBody, []);
+                }
+            }
             $routes = [
                 ['GET', '#coingecko#', '{"rates":{"eur":{"value":90000},"usd":{"value":100000}}}'],
                 ['GET', '#/api-keys/current$#', '{"permissions":["btcpay.store.cancreateinvoice:BTC-STORE-1","btcpay.store.canviewinvoices:BTC-STORE-1","btcpay.store.webhooks.canmodifywebhooks:BTC-STORE-1"]}'],
@@ -193,6 +200,8 @@ namespace {
         throw new ErrorException($str, 0, $no, $file, $line);
     });
 
+    // Not the real API host: every call of the handler must go where this constant says.
+    define('COINSNAP_SERVER_URL', 'https://api.coinsnap.test');
     define('B_PROLOG_INCLUDED', true);
     define('LANGUAGE_ID', 'de');
     require dirname(__DIR__) . '/coinsnap.payment/install/bitrix/modules/sale/handlers/paysystem/coinsnap/handler.php';
@@ -275,6 +284,62 @@ namespace {
     $m = $r['body']['metadata'] ?? [];
     check('sparse order: invoice created, orderNumber falls back to the ID', $r['template'] === 'redirect' && ($r['body']['orderId'] ?? null) === '58'
         && ($m['orderNumber'] ?? null) === '58' && !isset($m['customerName']) && !isset($m['lineItems']), $m);
+
+    // ===== New Coinsnap store: the real API answers 400 "No webhooks found." for an empty webhook list =====
+    function newStorePay(array $webhookList, array $create): array
+    {
+        Option::$values = ['main:server_name' => 'shop.example'];
+        Bitrix\Sale\PaySystem\Logger::$lines = [];
+        CurlClient::$calls = [];
+        CurlClient::$first = [array_merge(['GET', '#/webhooks$#'], $webhookList), array_merge(['POST', '#/webhooks$#'], $create)];
+        $handler = new CoinsnapHandler(['COINSNAP_RETURNURL' => 'https://shop.example/personal/order/', 'COINSNAP_STATUS_NEW' => 'N',
+            'COINSNAP_PROVIDER' => 'coinsnap', 'COINSNAP_STORE_ID' => 'CS-NEW', 'COINSNAP_API_KEY' => 'cs-key-1234']);
+        $template = $handler->initiatePay(new Payment(9, new Order(59, 'EUR', ['PRICE' => 10.0]), 10.0));
+        CurlClient::$first = [];
+        $posted = fn (string $path) => count(array_filter(CurlClient::$calls, fn ($c) => $c[0] === 'POST' && preg_match($path, $c[1])));
+        return ['template' => $template, 'message' => $handler->extra['message'] ?? null, 'webhooks' => $posted('#/webhooks$#'), 'invoices' => $posted('#/invoices$#'),
+            'stored' => json_decode(Option::get('coinsnap.payment', 'webhook_' . md5('coinsnap|CS-NEW'), ''), true)['secret'] ?? '',
+            'log' => implode("\n", Bitrix\Sale\PaySystem\Logger::$lines)];
+    }
+    $created = [200, '{"id":"WH-NEW","secret":"fresh-secret","url":"https://shop.example/bitrix/tools/sale_ps_result.php"}'];
+    $r = newStorePay([400, '{"message":"No webhooks found."}'], $created);
+    check('new store: 400 "No webhooks found." is an empty list, the webhook is registered', $r['webhooks'] === 1 && $r['stored'] === 'fresh-secret', $r);
+    check('new store: the payment starts', $r['template'] === 'redirect' && $r['invoices'] === 1 && $r['message'] === null, $r);
+    foreach ([[400, '{"message":"Store ID is required."}'], [400, 'Bad Request'], [401, '{"message":"Unauthorized"}'], [403, '{"message":"Forbidden"}'],
+        [429, '{"message":"Too many requests"}'], [500, '{"error":"An error occurred while trying to get webhooks."}']] as $answer) {
+        $r = newStorePay($answer, $created);
+        check("new store: webhook list answer {$answer[0]} " . substr($answer[1], 0, 30) . ' stays an error, nothing is registered, no payment',
+            $r['webhooks'] === 0 && $r['stored'] === '' && $r['invoices'] === 0 && $r['message'] === 'SALE_COINSNAP_ERROR_FORM', $r);
+    }
+
+    // ===== The API's reason for a refusal is logged (the buyer's text stays the same) =====
+    $r = newStorePay([400, '{"message":"No webhooks found."}'], [403, '{"message":"This store has reached its webhook limit. Please contact support to raise it."}']);
+    check('refused webhook: status and the API\'s reason are logged', str_contains($r['log'], 'the webhook could not be registered (status 403: This store has reached its webhook limit.'), $r['log']);
+    check('refused webhook: the buyer sees the general text and no payment starts', $r['message'] === 'SALE_COINSNAP_ERROR_FORM' && $r['invoices'] === 0, $r);
+    $r = newStorePay([429, '{"message":"Too many requests, please try again later."}'], $created);
+    check('failed webhook check: status and reason are logged', str_contains($r['log'], '(status 429: Too many requests, please try again later.)'), $r['log']);
+    $r = newStorePay([400, '{"message":"No webhooks found."}'], [400, json_encode(['message' => "<b>Webhook URL</b>\nmust be a valid HTTPS URL " . str_repeat('x', 500)])]);
+    check('refused webhook: the logged reason is one line of plain text, at most 200 characters',
+        str_contains($r['log'], '(status 400: Webhook URL must be a valid HTTPS URL x') && !str_contains($r['log'], '<b>') && !str_contains($r['log'], str_repeat('x', 180)), $r['log']);
+    $r = newStorePay([400, '{"message":"No webhooks found."}'], [500, '<html>Internal Server Error</html>']);
+    check('refused webhook: an answer without a message logs the status only', str_contains($r['log'], 'the webhook could not be registered (status 500)'), $r['log']);
+    $webhookLog = $r['log'];
+    CurlClient::$first = [['POST', '#/invoices$#', 403, '{"message":"Top up your prepaid balance to accept new payments."}']];
+    Bitrix\Sale\PaySystem\Logger::$lines = [];
+    $r = invoiceRequest('coinsnap', new Order(60, 'EUR', ['PRICE' => 10.0]));
+    CurlClient::$first = [];
+    $log = implode("\n", Bitrix\Sale\PaySystem\Logger::$lines);
+    check('refused invoice: status and the API\'s reason are logged', str_contains($log, 'invoice creation failed for order 60 (status 403: Top up your prepaid balance to accept new payments.)'), $log);
+    check('no API key or store ID in these log lines', !preg_match('/cs-key-1234|CS-NEW|CS-STORE-1/', $webhookLog . $log));
+
+    // ===== The buyer gets a general text, the technical one goes to the log; one API host; no rates call for Coinsnap =====
+    $r = newStorePay([401, '{"message":"Unauthorized"}'], $created);
+    check('webhook problem: the buyer sees the general "error while initializing the payment" text', $r['message'] === 'SALE_COINSNAP_ERROR_FORM', $r['message']);
+    check('webhook problem: the log keeps the technical line', str_contains($r['log'], 'the webhook could not be checked or registered') && str_contains($r['log'], 'status 401'), $r['log']);
+    $r = newStorePay([400, '{"message":"No webhooks found."}'], $created);
+    $urls = array_column(CurlClient::$calls, 1);
+    check('coinsnap: every API call goes to COINSNAP_SERVER_URL', $urls !== [] && array_unique(array_map(fn ($u) => parse_url($u, PHP_URL_HOST), $urls)) === ['api.coinsnap.test'], $urls);
+    check('coinsnap: no call to the rates service', !preg_grep('/coingecko/', $urls), $urls);
 
     echo "\n{$passed} passed, {$failed} failed\n";
     exit($failed === 0 ? 0 : 1);
