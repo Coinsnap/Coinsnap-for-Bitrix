@@ -8,7 +8,7 @@
 * Requires PHP: 8.1
 * Requires Bitrix: 14.0+
 * Compatible Bitrix versions: Small business, Business, Enterprise
-* Stable tag: 1.1.0
+* Stable tag: 1.2.1
 * License: GNU General Public License v3.0
 * License URI: https://github.com/Coinsnap/Coinsnap-for-Bitrix/blob/main/LICENSE
 
@@ -148,3 +148,10 @@ Read more about the integration configuration on [our Wiki](https://github.com/C
 * Removed: unused library classes that called WordPress functions or trusted posted BTCPay permissions (APIWebhook, BTCPayApiAuthorization).
 * Update: added automatic redirect setting.
 * Update: added redirect to custom URL after payment.
+
+### 1.2.1 :: 2026-12-01
+* Fix: On a new Coinsnap store that had no webhook yet, the module could not register its webhook and every payment stopped with "Unable to Set Webhook, Check Store ID and API Key". The webhook is now registered at the first checkout.
+* Fix: Coinsnap payments no longer need the CoinGecko exchange rate service. Before, no Coinsnap payment could start while that service was down or rate-limited. The rates are now loaded for BTCPay Server only.
+* Fix: When the payment server refuses the webhook or an invoice, the payment system log now says why (for example: the address is not HTTPS, the address is not reachable, the webhook limit is reached, the balance is empty).
+* Fix: If the webhook is not ready, the buyer sees the general text "An error occurred while initializing the payment" instead of a technical message about the Store ID and API Key.
+* Update: Invoices now carry the order details (order number, customer contact data and address, customer comment, basket lines, totals, delivery, coupons), so the merchant sees in Coinsnap or BTCPay Server what was bought and by whom.
